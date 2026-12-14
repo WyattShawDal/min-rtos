@@ -1,9 +1,5 @@
 # min-rtos Specification (Cortex-A9 / Zynq-7000)
 
-A minimal, high-density teaching RTOS for the ARM Cortex-A9 (ARMv7-A) on Zynq-7000, designed in the spirit of tinyGrad and PufferLib: flat static data structures, zero hidden abstraction layers, fast because it is direct, and small enough (~450–550 LOC total) to read and debug in one sitting.
-
----
-
 ## 1. Design Principles
 
 1. **Flat, inspectable state:** Static fixed-size kernel arrays (`RtosTask[MAX_TASKS]`, `RtosQueue[MAX_QUEUES]`, `IrqEntry[96]`). No heap allocation in the kernel. Every kernel object is trivially inspectable in GDB/JTAG.
@@ -69,6 +65,11 @@ Storing `RtosContext` directly in kernel memory (rather than on the user stack) 
 - Arguments in `r0–r2` (up to `r3`).
 - Return value written by kernel into `task->ctx.r[0]` (even when a task resumes later after blocking).
 
+### Task Lifecycle
+- **Runtime task creation:** `rtos_task_create(&cfg)` (`SYS_TASK_CREATE`) is callable from running `USR` tasks (and `rtos_k_task_create(&cfg)` is callable from `SVC` mode before `rtos_start()`). Both share the same kernel path, validate inputs (`RTOS_ERR_INVAL`), allocate a `TASK_FREE` slot (returning `RTOS_ERR_NOMEM` if all `RTOS_MAX_TASKS` slots are in use), and immediately preempt if the new task outranks the caller.
+- **Task exit & slot recycling:** `SYS_TASK_EXIT` removes the current task from the scheduler and immediately marks its slot `TASK_FREE` before restoring `sched_pick()`, so exited task slots are recycled with zero zombie state (only 3 task states: `TASK_FREE`, `TASK_READY`, `TASK_BLOCKED`).
+- **Task creation config (`RtosTaskCfg`):** Passing a pointer to `RtosTaskCfg` keeps `SYS_TASK_CREATE` to a single register argument (`r0`), stays within the 4-register `SVC` ABI, and allows scheduling labs to add fields without changing the syscall signature.
+
 ---
 
 ## 5. Zynq-7000 Hardware Surface (`zynq_hw.c`)
@@ -105,194 +106,45 @@ Core `rtos.c` calls only these 6 functions (implemented in `sched_fpp.c`):
 ### Timekeeping & Timeouts
 - Monotonic 32-bit `rtos_tick` incremented in IRQ #29.
 - Both `rtos_sleep(ticks)` and timed queue waits put the task in `TASK_BLOCKED` with `has_timeout = 1` and `wake_tick = rtos_tick + ticks`.
-- Each tick scans `rtos_tasks[0..RTOS_MAX_TASKS-1]` for blocked tasks where `has_timeout && (int32_t)(rtos_tick - t->wake_tick) >= 0` (wraparound-safe up to 2^31 ticks). If blocked on a queue, removes it from the queue's wait list and sets `t->ctx.r[0] = RTOS_ERR_TIMEOUT`.
+- Each tick scans `rtos_tasks[0..RTOS_MAX_TASKS-1]` for blocked tasks where `has_timeout && (int32_t)(rtos_tick - t->wake_tick) >= 0` (wraparound-safe up to $2^{31}$ ticks). If `t->wait_head != NULL`, it unlinks `t` in O(1) via `prev`/`next` and sets `t->ctx.r[0] = RTOS_ERR_TIMEOUT`.
 
 ---
 
 ## 7. Universal IPC: `RtosQueue`
 
+- Kernel-owned static table `RtosQueue rtos_queues[RTOS_MAX_QUEUES]` addressed by integer handle `int qid` (`0..RTOS_MAX_QUEUES-1`), keeping queue wait-list pointers in kernel memory (ready for MMU isolation).
 - Fixed-size ring buffer of `cap` elements of `elem_size` bytes using caller-provided `buf` (`buf = NULL` when `elem_size == 0`, acting as a pure counting/binary semaphore).
-- Two wait lists per queue: `send_wait` and `recv_wait`.
+- Two **priority-ordered** wait lists per queue: `send_wait` and `recv_wait`. Insertion keeps descending `prio` order with FIFO tie-breaking among equal priorities; waking the highest-priority waiter is O(1) (`pop` head).
+- Storing `RtosTask **wait_head` on `RtosTask` makes timeout removal completely generic across `send_wait`, `recv_wait`, and any future blocking primitives.
 - **Direct handoff / wake:**
-  - `send` with a waiting receiver copies directly into `waiter->ipc_buf` (if `elem_size > 0`), wakes `waiter` with `RTOS_OK`, and returns `RTOS_OK`.
+  - `send` with a waiting receiver copies directly into `waiter->ipc_buf` (if `elem_size > 0`), wakes the highest-priority `waiter` with `RTOS_OK`, and returns `RTOS_OK`.
   - `send` on a full queue: if `timeout == 0` (or `_isr`), returns `RTOS_ERR_FULL`; otherwise blocks on `send_wait` with optional timeout.
   - `recv` is symmetric (`RTOS_ERR_EMPTY` when non-blocking/ISR).
 
 ---
 
-## 8. Draft Header (`rtos.h`)
+## 8. Public Header & ABI (`rtos.h`)
 
-```c
-#pragma once
-#include <stdint.h>
-#include <stddef.h>
+The canonical public API, exposed kernel structs, `SVC #0` inline wrappers, and 6-function pluggable scheduler interface live in [`rtos.h`](rtos.h).
 
-/* ---- Config (override via -D if desired) ---- */
-#ifndef RTOS_MAX_TASKS
-#define RTOS_MAX_TASKS   32
-#endif
-#ifndef RTOS_MAX_QUEUES
-#define RTOS_MAX_QUEUES  16
-#endif
-#ifndef RTOS_NUM_PRIOS
-#define RTOS_NUM_PRIOS   32   /* 31 = highest, 0 = idle */
-#endif
-#ifndef RTOS_RR_TICKS
-#define RTOS_RR_TICKS    5    /* default RR time slice in ticks */
-#endif
-#ifndef RTOS_TICK_HZ
-#define RTOS_TICK_HZ     1000
-#endif
+### Syscall Table (`USR` -> `SVC #0`, ID in `r12`, args in `r0..r2`, return in `r0`)
 
-#define RTOS_FOREVER     0xFFFFFFFFu
-
-/* ---- Return codes ---- */
-enum {
-    RTOS_OK          =  0,
-    RTOS_ERR_TIMEOUT = -1,
-    RTOS_ERR_FULL    = -2,
-    RTOS_ERR_EMPTY   = -3,
-    RTOS_ERR_INVAL   = -4,
-    RTOS_ERR_NOMEM   = -5,
-};
-
-/* ---- Task state ---- */
-typedef enum {
-    TASK_FREE = 0,
-    TASK_READY,
-    TASK_BLOCKED,
-    TASK_DEAD,
-} TaskState;
-
-/* Must stay at offset 0 of RtosTask (matches offsets in arch_a9.S) */
-typedef struct {
-    uint32_t r[13];     /* +0..48  r0-r12 */
-    uint32_t sp;        /* +52     sp_usr */
-    uint32_t lr;        /* +56     lr_usr */
-    uint32_t pc;        /* +60     return pc */
-    uint32_t cpsr;      /* +64     saved cpsr */
-    uint32_t fpscr;     /* +68     VFP status */
-    uint64_t d[32];     /* +72     VFPv3/NEON d0-d31 (8-byte aligned) */
-} RtosContext;
-
-typedef struct RtosTask RtosTask;
-typedef struct RtosQueue RtosQueue;
-typedef void (*rtos_fn_t)(void *arg);
-typedef void (*rtos_isr_t)(void *arg);
-
-struct RtosTask {
-    RtosContext ctx;            /* MUST be first */
-
-    uint8_t     id;
-    uint8_t     state;          /* TaskState */
-    uint8_t     prio;           /* 0..RTOS_NUM_PRIOS-1 (higher = more urgent) */
-    uint8_t     has_timeout;
-
-    /* Scheduler fields (used by active sched_*.c) */
-    uint16_t    slice_rem;      /* RR ticks left */
-    uint16_t    slice_cfg;      /* RR quantum (0 = run to completion) */
-    uint32_t    period;         /* optional: RM / periodic tasks */
-    uint32_t    deadline;       /* optional: EDF absolute tick */
-
-    /* Sleep / Queue wait state */
-    uint32_t    wake_tick;      /* wrap-safe: (int32_t)(now - wake_tick) >= 0 */
-    RtosQueue  *wait_q;         /* queue currently blocked on, or NULL */
-    void       *ipc_buf;        /* user buffer for pending send/recv */
-
-    /* Intrusive links: ready queue OR wait queue (mutually exclusive) */
-    RtosTask   *next;
-    RtosTask   *prev;
-
-    const char *name;           /* debug label */
-};
-
-struct RtosQueue {
-    uint8_t    *buf;            /* caller-provided ring buffer (NULL if elem_size==0) */
-    uint16_t    elem_size;      /* 0 = counting/binary semaphore */
-    uint16_t    cap;
-    uint16_t    head;
-    uint16_t    tail;
-    uint16_t    count;
-    uint8_t     used;
-    RtosTask   *send_wait;      /* list of blocked senders */
-    RtosTask   *recv_wait;      /* list of blocked receivers */
-};
-
-/* ---- Boot-time / Kernel setup API (called in SVC mode before rtos_start) ---- */
-void rtos_init(void);
-void rtos_start(void) __attribute__((noreturn));
-
-int  rtos_task_create(const char *name, rtos_fn_t fn, void *arg,
-                      void *stack_mem, size_t stack_bytes, uint8_t prio);
-int  rtos_queue_create(void *buf, uint16_t elem_size, uint16_t cap);
-
-/* Zynq GIC IRQ API (IRQ IDs 0..95; Private Timer is 29) */
-int  rtos_irq_register(uint32_t irq_id, rtos_isr_t fn, void *arg);
-void rtos_irq_enable(uint32_t irq_id);
-void rtos_irq_disable(uint32_t irq_id);
-
-/* ISR-safe Queue calls (non-blocking, callable from registered ISRs) */
-int      rtos_queue_send_isr(int qid, const void *item);
-int      rtos_queue_recv_isr(int qid, void *item);
-uint32_t rtos_ticks_isr(void);
-
-/* ---- Syscall numbers (USR -> SVC #0, id in r12) ---- */
-enum {
-    SYS_YIELD      = 0,
-    SYS_SLEEP      = 1,
-    SYS_TICKS      = 2,
-    SYS_TASK_EXIT  = 3,
-    SYS_TASK_SELF  = 4,
-    SYS_QUEUE_SEND = 5,
-    SYS_QUEUE_RECV = 6,
-};
-
-/* ---- User-mode API (inline SVC wrappers) ---- */
-static inline int _rtos_svc(uint32_t num, uint32_t a0, uint32_t a1, uint32_t a2) {
-    register uint32_t r0  __asm__("r0")  = a0;
-    register uint32_t r1  __asm__("r1")  = a1;
-    register uint32_t r2  __asm__("r2")  = a2;
-    register uint32_t r12 __asm__("r12") = num;
-    __asm__ volatile("svc #0"
-        : "+r"(r0)
-        : "r"(r1), "r"(r2), "r"(r12)
-        : "memory");
-    return (int)r0;
-}
-
-static inline void     rtos_yield(void)                              { _rtos_svc(SYS_YIELD, 0, 0, 0); }
-static inline void     rtos_sleep(uint32_t ticks)                    { _rtos_svc(SYS_SLEEP, ticks, 0, 0); }
-static inline uint32_t rtos_ticks(void)                              { return (uint32_t)_rtos_svc(SYS_TICKS, 0, 0, 0); }
-static inline void     rtos_task_exit(void)                          { _rtos_svc(SYS_TASK_EXIT, 0, 0, 0); }
-static inline int      rtos_self(void)                               { return _rtos_svc(SYS_TASK_SELF, 0, 0, 0); }
-static inline int      rtos_queue_send(int qid, const void *item, uint32_t timeout) {
-    return _rtos_svc(SYS_QUEUE_SEND, (uint32_t)qid, (uint32_t)(uintptr_t)item, timeout);
-}
-static inline int      rtos_queue_recv(int qid, void *item, uint32_t timeout) {
-    return _rtos_svc(SYS_QUEUE_RECV, (uint32_t)qid, (uint32_t)(uintptr_t)item, timeout);
-}
-
-/* ---- Pluggable Scheduler Interface (implemented by sched_*.c) ---- */
-void      sched_init(void);
-void      sched_ready(RtosTask *t);
-void      sched_unready(RtosTask *t);
-void      sched_yield(RtosTask *cur);
-void      sched_tick(RtosTask *cur);
-RtosTask *sched_pick(void);
-```
+| ID | Name | Args | Returns |
+|---|---|---|---|
+| `0` | `SYS_YIELD` | — | `0` |
+| `1` | `SYS_SLEEP` | `r0 = ticks` | `0` |
+| `2` | `SYS_TICKS` | — | `uint32_t` current tick |
+| `3` | `SYS_TASK_CREATE` | `r0 = const RtosTaskCfg *cfg` | `tid` (`>= 0`) or `RTOS_ERR_INVAL` / `RTOS_ERR_NOMEM` |
+| `4` | `SYS_TASK_EXIT` | — | *(does not return)* |
+| `5` | `SYS_TASK_SELF` | — | `tid` |
+| `6` | `SYS_QUEUE_SEND` | `r0 = qid, r1 = item, r2 = timeout` | `RTOS_OK` / `RTOS_ERR_*` |
+| `7` | `SYS_QUEUE_RECV` | `r0 = qid, r1 = item, r2 = timeout` | `RTOS_OK` / `RTOS_ERR_*` |
 
 ---
 
-## 9. Open Decisions to Finalize Next Session
+## 9. Natural Course Lab Extensions
 
-1. **Dynamic vs boot-time creation:** Keep `rtos_task_create` / `rtos_queue_create` boot-time-only (in `SVC` before `rtos_start()`), or expose `SYS_TASK_CREATE` for runtime spawning?
-2. **Queue handles (`int qid`) vs `RtosQueue *`:** Confirm kernel-owned integer handles (`qid`) for future MMU isolation vs caller-allocated structs.
-3. **Periodic / deadline syscalls:** Add `rtos_sleep_until(uint32_t abs_tick)` and/or `rtos_set_deadline(uint32_t abs_tick)` to the base syscall table for EDF / RM labs?
-4. **Priority-ordered vs FIFO wait queues:** Wake waiters in FIFO order (simplest) or priority order (better real-time behavior, ~5 extra LOC)?
-
-## 10. Natural Course Lab Extensions
-
-- **Scheduling labs:** Swap `sched_fpp.c` for EDF, Rate Monotonic, MLFQ, or Stride/Lottery.
+- **Scheduling labs:** Swap `sched_fpp.c` for EDF, Rate Monotonic, MLFQ, or Stride/Lottery (and add `sleep_until` / `set_deadline` syscalls as part of the lab).
 - **Memory isolation lab:** Toggle L1 MMU section AP bits so `USR` tasks fault on kernel memory (`DABT` handler).
 - **Priority inversion & inheritance lab:** Demonstrate inversion with a binary queue, then add a priority-inheriting mutex.
 - **Peripherals & FPGA PL lab:** Hook Zynq UART / GPIO / `IRQ_F2P` via `rtos_irq_register()` + `rtos_queue_send_isr()`.
