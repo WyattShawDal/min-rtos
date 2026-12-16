@@ -2,7 +2,7 @@
  * file: sched_fpp.c
  * author: Wyatt Shaw
  * date: 2026-12-14
- * info: This file contains the 6 core functions for scheduling of the RTOS kernel
+ * info: This file contains the core functions for scheduling of the RTOS kernel
  */
 
 #include "rtos.h"
